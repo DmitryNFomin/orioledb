@@ -228,7 +228,10 @@ class AmcheckTest(BaseTest):
 		self.assertTrue(any('check failed' in r[1] for r in rows),
 		                f"unexpected verify_orioledb output: {rows!r}")
 
-	def verify_orioledb_page_checksum_base(self, data_checksums, corrupt):
+	def verify_orioledb_page_checksum_base(self,
+	                                       data_checksums,
+	                                       corrupt,
+	                                       compress=False):
 		"""
 		Shared helper for the page-checksum tests. Page checksums are
 		governed by PG's cluster-wide data_checksums, set at initdb time, so
@@ -236,7 +239,13 @@ class AmcheckTest(BaseTest):
 		create + checkpoint a table, optionally corrupt a page byte on disk,
 		restart, and assert on the log depending on the (data_checksums,
 		corrupt) combination.
+
+		With compress=True the table is created WITH (compress = 1) and filled
+		with both compressible and incompressible rows, so the on-disk image
+		exercises both the compressed-extent path and the full-block
+		(len == 1) path in read_page_from_disk / write_page_to_disk.
 		"""
+		import random
 		import struct
 
 		initdb_args = ["--no-locale", "--encoding=UTF8"]
@@ -252,17 +261,44 @@ class AmcheckTest(BaseTest):
 		self.node = node
 
 		node.start()
-		node.safe_psql(
-		    'postgres', """
-			CREATE EXTENSION IF NOT EXISTS orioledb;
-			CREATE TABLE o_corrupt (
-				k int PRIMARY KEY,
-				v text NOT NULL
-			) USING orioledb;
-			INSERT INTO o_corrupt
-				SELECT i, repeat('x', 200) FROM generate_series(1, 1000) i;
-			CHECKPOINT;
-		""")
+		if compress:
+			row_count = 1400
+			node.safe_psql(
+			    'postgres', """
+				CREATE EXTENSION IF NOT EXISTS orioledb;
+				CREATE TABLE o_corrupt (
+					k int PRIMARY KEY,
+					v bytea NOT NULL
+				) USING orioledb WITH (compress = 1);
+				INSERT INTO o_corrupt
+					SELECT i, decode(repeat('78', 200), 'hex')
+					FROM generate_series(1, 1000) i;
+			""")
+			# Incompressible rows so some leaf pages stay above the block size
+			# and get stored full-block (the len == 1 path). A fixed-seed PRNG
+			# keeps the run reproducible; the assertions don't depend on the
+			# actual bytes, only on the pages being incompressible.
+			rnd = random.Random(1234)
+			con = node.connect()
+			for i in range(1001, row_count + 1):
+				con.execute("INSERT INTO o_corrupt VALUES (%s, %s)", i,
+				            rnd.randbytes(2560))
+			con.commit()
+			con.close()
+			node.safe_psql('postgres', "CHECKPOINT;")
+		else:
+			row_count = 1000
+			node.safe_psql(
+			    'postgres', """
+				CREATE EXTENSION IF NOT EXISTS orioledb;
+				CREATE TABLE o_corrupt (
+					k int PRIMARY KEY,
+					v text NOT NULL
+				) USING orioledb;
+				INSERT INTO o_corrupt
+					SELECT i, repeat('x', 200) FROM generate_series(1, 1000) i;
+				CHECKPOINT;
+			""")
 
 		datoid, pkey_relnode = node.execute(
 		    'postgres', """
@@ -281,8 +317,21 @@ class AmcheckTest(BaseTest):
 			page_files = sorted(glob.glob(pattern))
 			self.assertTrue(page_files, f"no page files matched {pattern}")
 			with open(page_files[-1], 'r+b') as f:
-				f.seek(16000)
-				f.write(struct.pack('<Q', 0xDEADBEEF))
+				if compress:
+					# Compressed extents are variably sized and the file is
+					# sparse, so a fixed offset can land in a hole. Flip the
+					# last non-zero byte instead: it is guaranteed to sit inside
+					# a written extent's checksummed region.
+					data = f.read()
+					pos = len(data)
+					while pos > 0 and data[pos - 1] == 0:
+						pos -= 1
+					self.assertGreater(pos, 0, "page file is all zeroes")
+					f.seek(pos - 1)
+					f.write(bytes([data[pos - 1] ^ 0xFF]))
+				else:
+					f.seek(16000)
+					f.write(struct.pack('<Q', 0xDEADBEEF))
 
 		node.start()
 		if data_checksums and corrupt:
@@ -314,6 +363,15 @@ class AmcheckTest(BaseTest):
 				pass
 			with open(os.path.join(node.logs_dir, 'postgresql.log')) as f:
 				self.assertNotIn("page checksum mismatch", f.read())
+		else:
+			# Clean round-trip: reading every page back from cold cache must
+			# not report a checksum mismatch.
+			self.assertEqual(
+			    node.execute('postgres',
+			                 "SELECT count(*) FROM o_corrupt;")[0][0],
+			    row_count)
+			with open(os.path.join(node.logs_dir, 'postgresql.log')) as f:
+				self.assertNotIn("page checksum mismatch", f.read())
 
 	def test_verify_orioledb_page_corruption(self):
 		"""
@@ -328,6 +386,26 @@ class AmcheckTest(BaseTest):
 		WARNING - verification is skipped.
 		"""
 		self.verify_orioledb_page_checksum_base(False, corrupt=True)
+
+	def test_verify_orioledb_page_corruption_compressed(self):
+		"""
+		With data_checksums on, corrupting an on-disk page of a compressed
+		table must produce a 'page checksum mismatch' WARNING, exercising the
+		compressed read path in read_page_from_disk.
+		"""
+		self.verify_orioledb_page_checksum_base(True,
+		                                        corrupt=True,
+		                                        compress=True)
+
+	def test_verify_orioledb_compressed_checksums_clean(self):
+		"""
+		With data_checksums on, a compressed table mixing compressed and
+		full-block (len == 1) pages must round-trip through disk with no
+		checksum mismatch.
+		"""
+		self.verify_orioledb_page_checksum_base(True,
+		                                        corrupt=False,
+		                                        compress=True)
 
 	def test_verify_orioledb_during_checkpoint(self):
 		"""

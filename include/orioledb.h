@@ -428,12 +428,18 @@ do { \
 	(checksum) = __tmp * FNV_PRIME ^ (__tmp >> 17); \
 } while (0)
 
+static inline uint32
+oriole_checksum_block_len(uint32 blk_size)
+{
+	return (uint32) (blk_size / (sizeof(uint32) * N_SUMS));
+}
+
 /*
  * Block checksum algorithm.  The page must be adequately aligned
  * (at least on 4-byte boundary).
  */
 static inline uint32
-oriole_checksum_block(const OrioleDBChecksummablePage *page)
+oriole_checksum_block(const OrioleDBChecksummablePage *page, uint32 len)
 {
 	uint32		sums[N_SUMS];
 	uint32		result = 0;
@@ -444,7 +450,7 @@ oriole_checksum_block(const OrioleDBChecksummablePage *page)
 	memcpy(sums, checksumBaseOffsets, sizeof(checksumBaseOffsets));
 
 	/* main checksum calculation */
-	for (i = 0; i < (uint32) (ORIOLEDB_BLCKSZ / (sizeof(uint32) * N_SUMS)); i++)
+	for (i = 0; i < len; i++)
 		for (j = 0; j < N_SUMS; j++)
 			CHECKSUM_COMP(sums[j], page->data[i][j]);
 

@@ -1251,19 +1251,13 @@ convert_orioledb_page_version(Pointer img)
 
 static bool
 check_orioledb_page_checksum(OrioleDBOndiskPageHeader ondisk_page_header,
-							 char *buf, const char *label)
+							 char *buf, const char *label, uint32 len)
 {
 	uint16		computedCheckSum = 0;
 
-	/*
-	 * We've taken the pg_checksums approach with offline pages rewrite
-	 */
-	if (!DataChecksumsEnabled())
-		return true;
-
 	((OrioleDBOndiskPageHeader *) buf)->checkSum = 0;
 
-	computedCheckSum = (uint16) ((oriole_checksum_block((const OrioleDBChecksummablePage *) buf) % 65535) + 1);
+	computedCheckSum = (uint16) ((oriole_checksum_block((const OrioleDBChecksummablePage *) buf, len) % 65535) + 1);
 
 	elog(DEBUG1, "Read %s disk page: stored checksum %u, computed checksum %u",
 		 label, ondisk_page_header.checkSum, computedCheckSum);
@@ -1343,13 +1337,11 @@ read_page_from_disk(BTreeDescr *desc, Pointer img, uint64 downlink,
 			return false;
 
 		ondisk_page_header = *((OrioleDBOndiskPageHeader *) img);
-
 		needs_page_version_convert = check_orioledb_page_version(ondisk_page_header);
 
-		if (!check_orioledb_page_checksum(ondisk_page_header, img, "plain"))
-		{
+		if (DataChecksumsEnabled() &&
+			!check_orioledb_page_checksum(ondisk_page_header, img, "plain", oriole_checksum_block_len(read_size)))
 			return false;
-		}
 
 		elog(DEBUG1, "Read plain disk page: checkpoint %u", ondisk_page_header.checkpointNum);
 	}
@@ -1372,15 +1364,11 @@ read_page_from_disk(BTreeDescr *desc, Pointer img, uint64 downlink,
 				return false;
 
 			ondisk_page_header = *((OrioleDBOndiskPageHeader *) buf);
-
 			needs_page_version_convert = check_orioledb_page_version(ondisk_page_header);
 
-			memset(&buf[read_size], 0, ORIOLEDB_BLCKSZ - read_size);
-
-			if (!check_orioledb_page_checksum(ondisk_page_header, buf, "compressed"))
-			{
+			if (DataChecksumsEnabled() &&
+				!check_orioledb_page_checksum(ondisk_page_header, buf, "compressed", oriole_checksum_block_len(read_size)))
 				return false;
-			}
 
 			needs_compress_version_convert = check_orioledb_compress_version(ondisk_page_header);
 			Assert(!needs_compress_version_convert);
@@ -1397,19 +1385,34 @@ read_page_from_disk(BTreeDescr *desc, Pointer img, uint64 downlink,
 		else
 		{
 			byte_offset = (off_t) offset * (off_t) ORIOLEDB_COMP_BLCKSZ;
-			read_size = ORIOLEDB_BLCKSZ;
+			read_size = O_PAGE_HEADER_SIZE;
 
-			err = btree_smgr_read(desc, img, chkpNum, read_size, byte_offset) != read_size;
+			/* details about written image parts are in write_page_to_disk */
+			err = btree_smgr_read(desc, (Pointer) &ondisk_page_header, chkpNum, read_size, byte_offset) != read_size;
+			byte_offset += read_size;
+
 			if (err)
 				return false;
 
-			ondisk_page_header = *((OrioleDBOndiskPageHeader *) img);
+			read_size = ORIOLEDB_BLCKSZ - O_PAGE_HEADER_SIZE;
+			err = btree_smgr_read(desc, img + O_PAGE_HEADER_SIZE, chkpNum, read_size, byte_offset) != read_size;
+			if (err)
+				return false;
 
 			needs_page_version_convert = check_orioledb_page_version(ondisk_page_header);
 
-			if (!check_orioledb_page_checksum(ondisk_page_header, img, "compressed (len=1)"))
+			if (DataChecksumsEnabled())
 			{
-				return false;
+				/*
+				 * The body is already in place at img + O_PAGE_HEADER_SIZE;
+				 * put the header back in front of it so img holds the whole
+				 * on-disk image, then verify.  img's header area is
+				 * overwritten below.
+				 */
+				memcpy(img, &ondisk_page_header, O_PAGE_HEADER_SIZE);
+
+				if (!check_orioledb_page_checksum(ondisk_page_header, img, "compressed (len=1)", oriole_checksum_block_len(ORIOLEDB_BLCKSZ)))
+					return false;
 			}
 
 			elog(DEBUG1, "Read disk page: checkpoint %u size %d", ondisk_page_header.checkpointNum, ORIOLEDB_BLCKSZ);
@@ -1448,16 +1451,13 @@ static bool
 write_page_to_disk(BTreeDescr *desc, FileExtent *extent, uint32 curChkpNum,
 				   Pointer page, off_t page_size)
 {
+
 	off_t		byte_offset,
 				write_size;
 	bool		err = false;
 	uint32		chkpNum = 0;
-
-	/* for the aligment required by oriole_checksum_block */
 	OrioleDBChecksummablePage cp;
 	char	   *buf = (char *) &cp;
-
-	OrioleDBOndiskPageHeader *ondisk_page_header;
 
 	Assert(FileExtentOffIsValid(extent->off));
 
@@ -1469,32 +1469,39 @@ write_page_to_disk(BTreeDescr *desc, FileExtent *extent, uint32 curChkpNum,
 		byte_offset &= S3_OFFSET_MASK;
 	}
 
-	memset(buf, 0, O_PAGE_HEADER_SIZE);
-
-	ondisk_page_header = (OrioleDBOndiskPageHeader *) buf;
-	ondisk_page_header->checkpointNum = curChkpNum;
-	ondisk_page_header->page_version = ORIOLEDB_PAGE_VERSION;
-
 	if (!OCompressIsValid(desc->compress))
 	{
+		OrioleDBOndiskPageHeader *ondisk_page_header;
+
 		/*
 		 * Easy case, write whole page to uncompressed index.
 		 */
 		Assert(extent->len == 1);
 		Assert(page_size == ORIOLEDB_BLCKSZ);
 
-		write_size = ORIOLEDB_BLCKSZ;
-
 		if (use_device)
 			byte_offset *= (off_t) ORIOLEDB_COMP_BLCKSZ;
 		else
 			byte_offset *= (off_t) ORIOLEDB_BLCKSZ;
+		write_size = ORIOLEDB_BLCKSZ;
 
+		memset(buf, 0, O_PAGE_HEADER_SIZE);
+		ondisk_page_header = (OrioleDBOndiskPageHeader *) buf;
+		ondisk_page_header->checkpointNum = curChkpNum;
+		ondisk_page_header->page_version = ORIOLEDB_PAGE_VERSION;
 		memcpy(&buf[O_PAGE_HEADER_SIZE], page + O_PAGE_HEADER_SIZE, ORIOLEDB_BLCKSZ - O_PAGE_HEADER_SIZE);
-		/* now buf has header then page in full, can be written in one call */
+
+		if (DataChecksumsEnabled())
+			ondisk_page_header->checkSum = (uint16) ((oriole_checksum_block(&cp, oriole_checksum_block_len(write_size)) % 65535) + 1);
+
+		err = btree_smgr_write(desc, buf, chkpNum, write_size, byte_offset) != write_size;
+
+		elog(DEBUG1, "Wrote plain disk page: checkpoint %u", curChkpNum);
 	}
 	else
 	{
+		OrioleDBOndiskPageHeader ondisk_page_header = {0};
+
 		byte_offset *= (off_t) ORIOLEDB_COMP_BLCKSZ;
 
 		/*
@@ -1502,45 +1509,69 @@ write_page_to_disk(BTreeDescr *desc, FileExtent *extent, uint32 curChkpNum,
 		 */
 		Assert(sizeof(((OrioleDBOndiskPageHeader *) 0)->compress_page_size) == sizeof(uint16));
 		Assert(ORIOLEDB_BLCKSZ < UINT16_MAX);
-		ondisk_page_header->compress_page_size = page_size;
-		ondisk_page_header->compress_version = ORIOLEDB_COMPRESS_VERSION;
 
+		/* Write header first */
+		ondisk_page_header.compress_page_size = page_size;
+		ondisk_page_header.checkpointNum = curChkpNum;
+		ondisk_page_header.compress_version = ORIOLEDB_COMPRESS_VERSION;
+		ondisk_page_header.page_version = ORIOLEDB_PAGE_VERSION;
+
+		if (DataChecksumsEnabled())
+		{
+			off_t		image_size;
+			char	   *body;
+
+			if (page_size != ORIOLEDB_BLCKSZ)
+			{
+				image_size = extent->len * ORIOLEDB_COMP_BLCKSZ;
+				body = page;
+			}
+			else
+			{
+				/*
+				 * Compression freed less than one ORIOLEDB_COMP_BLCKSZ, so
+				 * the page is stored full and its header is inline in page.
+				 */
+				image_size = ORIOLEDB_BLCKSZ;
+				body = page + O_PAGE_HEADER_SIZE;
+			}
+
+			memcpy(buf, &ondisk_page_header, O_PAGE_HEADER_SIZE);
+			memcpy(&buf[O_PAGE_HEADER_SIZE], body, image_size - O_PAGE_HEADER_SIZE);
+			ondisk_page_header.checkSum = (uint16) ((oriole_checksum_block(&cp, oriole_checksum_block_len(image_size)) % 65535) + 1);
+		}
+
+		write_size = O_PAGE_HEADER_SIZE;
+		err = btree_smgr_write(desc, (char *) &ondisk_page_header, chkpNum, write_size, byte_offset) != write_size;
+		byte_offset += write_size;
+
+		if (err)
+			return false;
+
+		/* Write everything left except header, which is already written */
 		if (page_size != ORIOLEDB_BLCKSZ)
 		{
 			/*
 			 * Compressed chunks don't have external header, just make up for
 			 * length
 			 */
-			write_size = extent->len * ORIOLEDB_COMP_BLCKSZ;
-
-			/*
-			 * zero all the way to the block end, so we dont have stack
-			 * garbage and whatever write_size-page_size has
-			 */
-			memcpy(&buf[O_PAGE_HEADER_SIZE], page, page_size);
-			memset(&buf[O_PAGE_HEADER_SIZE + page_size], 0, ORIOLEDB_BLCKSZ - O_PAGE_HEADER_SIZE - page_size);
+			write_size = extent->len * ORIOLEDB_COMP_BLCKSZ - O_PAGE_HEADER_SIZE;
+			err = btree_smgr_write(desc, page, chkpNum, write_size, byte_offset) != write_size;
 		}
 		else
 		{
-			/* Non-comprssed page really looks like a plain page */
-			write_size = ORIOLEDB_BLCKSZ;
-			memcpy(&buf[O_PAGE_HEADER_SIZE], page + O_PAGE_HEADER_SIZE, ORIOLEDB_BLCKSZ - O_PAGE_HEADER_SIZE);
+			/*
+			 * For non-compresses page cut already written header and make up
+			 * for length
+			 */
+			page += O_PAGE_HEADER_SIZE;
+			write_size = ORIOLEDB_BLCKSZ - O_PAGE_HEADER_SIZE;
+			err = btree_smgr_write(desc, page, chkpNum, write_size, byte_offset) != write_size;
 		}
 
-		/* now buf has header then page in full, can be written in one call */
-	}
+		elog(DEBUG1, "Wrote disk page: checkpoint %u size %d", curChkpNum, (int) page_size);
 
-	ondisk_page_header->checkSum = 0;
-	/* if enabled, ->checkSum won't be zero (+1) */
-	if (DataChecksumsEnabled())
-	{
-		/* mirror checksum_impl.h */
-		ondisk_page_header->checkSum = (uint16) ((oriole_checksum_block(&cp) % 65535) + 1);
-		/* TODO: blckid thingy here */
 	}
-	err = btree_smgr_write(desc, buf, chkpNum, write_size, byte_offset) != write_size;
-
-	elog(DEBUG1, "Wrote disk page: checkpoint %u size %d", curChkpNum, (int) page_size);
 
 	return !err;
 }
