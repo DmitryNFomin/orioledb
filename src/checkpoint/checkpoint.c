@@ -5612,22 +5612,30 @@ evictable_tree_init_meta(BTreeDescr *desc, EvictedTreeData **evicted_data,
 	{
 		OrioleDBPageDesc *root_desc;
 		char		pg_attribute_aligned(sizeof(uint32)) buf[ORIOLEDB_BLCKSZ];
-		bool		rerror;
+		OReadPageResult read_result;
 
 		lock_page(desc->rootInfo.rootPageBlkno);
 		page_block_reads(desc->rootInfo.rootPageBlkno);
 		root_desc = O_GET_IN_MEMORY_PAGEDESC(desc->rootInfo.rootPageBlkno);
 
-		rerror = !read_page_from_disk(desc, buf, file_header.rootDownlink, &root_desc->fileExtent);
+		read_result = read_page_from_disk(desc, buf, file_header.rootDownlink,
+										  &root_desc->fileExtent);
 
-		if (rerror)
+		if (read_result != OReadPageResultOk)
 		{
 			unlock_page(desc->rootInfo.rootPageBlkno);
-			ereport(ERROR, (errcode_for_file_access(),
-							errmsg("could not read rootPageBlkno page from %s: %m",
-								   btree_smgr_filename(desc,
-													   DOWNLINK_GET_DISK_OFF(file_header.rootDownlink),
-													   chkp_num))));
+			if (read_result == OReadPageResultChecksumFailed)
+				ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+								errmsg("invalid rootPageBlkno page in %s",
+									   btree_smgr_filename(desc,
+														   DOWNLINK_GET_DISK_OFF(file_header.rootDownlink),
+														   chkp_num))));
+			else
+				ereport(ERROR, (errcode_for_file_access(),
+								errmsg("could not read rootPageBlkno page from %s: %m",
+									   btree_smgr_filename(desc,
+														   DOWNLINK_GET_DISK_OFF(file_header.rootDownlink),
+														   chkp_num))));
 		}
 
 		put_page_image(desc->rootInfo.rootPageBlkno, buf);

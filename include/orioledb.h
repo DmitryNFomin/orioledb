@@ -404,6 +404,11 @@ typedef union
 StaticAssertDecl(sizeof(OrioleDBChecksummablePage) == ORIOLEDB_BLCKSZ,
 				 "OrioleDBChecksummablePage size doesn't match ORIOLEDB_BLCKSZ");
 
+StaticAssertDecl(ORIOLEDB_BLCKSZ % (sizeof(uint32) * N_SUMS) == 0,
+				 "ORIOLEDB_BLCKSZ is not a multiple of sizeof(uint32) * N_SUMS");
+StaticAssertDecl(ORIOLEDB_COMP_BLCKSZ % (sizeof(uint32) * N_SUMS) == 0,
+				 "ORIOLEDB_COMP_BLCKSZ is not a multiple of sizeof(uint32) * N_SUMS");
+
 /*
  * Base offsets to initialize each of the parallel FNV hashes into a
  * different initial state.
